@@ -37,6 +37,14 @@
 // Launching Python from here: its output lands in the SC post window, and
 // macOS asks for camera access on behalf of SuperCollider (the parent app) the
 // first time. Starting Python in your terminal is the safer default.
+//
+// If reset needed
+//
+
+//Server.killAll;
+//s.options.numInputBusChannels = 0;
+//s.options.outDevice = "Pebble V3";
+//s.reboot;
 
 (
 var dir, steps, waitFor, t0;

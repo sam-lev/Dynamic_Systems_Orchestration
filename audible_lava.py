@@ -1,5 +1,25 @@
 #!/usr/bin/env python3
-# audible_lava.py -- Audible Lava / DSO v4.13 (MPE Edition)
+# audible_lava.py -- Audible Lava / DSO v4.15 (MPE Edition)
+#
+# v4.15 (Nov 2026): RAVE lead voices (rave_lead.py + blob_synth_rave_lead.scd).
+#   The few voices the governor hears as predominant (its time-span role
+#   softmax, re-tempered) each go through their OWN RAVE model instance,
+#   separate from the v4.11 full-mix bank. Their nodes are moved between a
+#   pair of tap nodes that isolate them by subtraction; the lane's model reads
+#   that signal, and the voice crossfades into its model by its lead weight.
+#   Off by default. RAVE tab: SHIFT + model key = lead model, V = lead lanes
+#   on/off, [ ] = lead mix, , . = lanes (model instances); 'l' on the video
+#   window toggles too. --no-lead leaves it out, --lead-on starts it on.
+#
+# v4.14.1 (Nov 2026): 'p' and 'k' on the video window are back (v4.10.4 and
+#   v4.10.3; the v4.12 rebuild of this file dropped both by mistake).
+#   'p' toggles rich <-> classic AND now moves every live sustained voice
+#   across at once (palette_switch.py): each drone crossfades onto the other
+#   palette's SynthDef over its own release/attack, with no birth strike.
+#   Before, a drone only changed when its slot next respawned, which since
+#   v4.13 can take minutes for a still blob. Hits, paired heads and melody
+#   notes change on their next onset, as before. 'k' respawns the master
+#   space (clears its reverb / Greyhole state).
 #
 # v4.13 (Nov 2026): one blob, one voice (tracker_stability.py, additive).
 #   A still blob whose detected persistence region fluctuates no longer
@@ -116,10 +136,12 @@
 #   python audible_lava.py --rave-on     # start with the RAVE layer on (v4.11)
 #   python audible_lava.py --no-continuity  # v4.11 voice binding / levels (v4.12)
 #   python audible_lava.py --no-stable-tracker  # plain v4.12 BlobTracker (v4.13)
+#   python audible_lava.py --no-lead     # no RAVE lead lanes (v4.15)
+#   python audible_lava.py --lead-on     # start with the lead lanes on (v4.15)
 #
 # SuperCollider load order for the rich palette + RAVE:
 #   blob_synth.scd -> blob_synth_hits.scd -> melody_hit.scd
-#     -> blob_synth_rich.scd -> blob_synth_rave.scd
+#     -> blob_synth_rich.scd -> blob_synth_rave.scd -> blob_synth_rave_lead.scd
 #
 # v4.9.1: the Lava Climb game feed (lava_bridge.py / lava_climb.py) is removed
 # from the main loop; no UDP publisher is created.
@@ -134,7 +156,11 @@
 #   v    toggle voice slot HUD
 #   n    toggle melody / rhythm layer                      (v4.9)
 #   x    toggle master space bypass (A/B the insert)       (v4.10)
+#   k    respawn the master space (clears reverb state)    (v4.10.3)
+#   p    toggle rich / classic synth palette live          (v4.10.4; v4.14.1
+#        also crossfades the sustained voices immediately)
 #   a    toggle RAVE timbre-transfer layer                 (v4.11)
+#   l    toggle RAVE lead lanes                            (v4.15)
 #   b    re-capture background reference (configured mode) / reset MOG2
 #   w    re-capture background reference WARM (lamp already running) (v4.9)
 #   [    persistence threshold -
@@ -160,8 +186,10 @@ from score_governor  import ScoreGovernor           # v4.2 topological score gra
 from melody_rhythm   import MelodyEngine            # v4.9 hazard onsets + band pitch
 import synth_palette                                # v4.10 rich palette + master space
 import rave_layer                                   # v4.11 RAVE timbre transfer
+import rave_lead                                    # v4.15 predominant voices -> own RAVE instance
 import voice_continuity                             # v4.12 every tracked blob keeps a voice
 import tracker_stability                            # v4.13 one blob, one voice
+import palette_switch                               # v4.14.1 'p' moves live voices too
 from controller      import (
     KeyboardController,
     NOTE_ON, NOTE_OFF, SELECT_SLOT, SET_PARAM,
@@ -264,6 +292,20 @@ RAVE_LAYER           = True
 RAVE_ON_AT_START     = False
 RAVE_MIX             = 0.7
 RAVE_IN_GAIN         = 1.0
+
+# ── RAVE lead voices (v4.15) ─────────────────────────────────────────────────
+# LEAD_LAYER installs the lead taps (needs the RAVE layer; --no-lead removes
+# them). The lanes start OFF (LEAD_ON_AT_START / --lead-on). LEAD_LANES is how
+# many predominant voices get their own model instance at once (each active
+# lane is one inference thread, occupied or not; 1..4, ',' / '.' in the RAVE
+# tab). LEAD_MODEL is the model every lane uses (SHIFT + model key changes
+# it). LEAD_MIX: a lead voice at full lead weight is heard dry * (1 - mix)
+# plus its model at mix.
+LEAD_LAYER           = True
+LEAD_ON_AT_START     = False
+LEAD_LANES           = 2
+LEAD_MODEL           = "solord"
+LEAD_MIX             = 0.7
 
 PERS_STEP            = 2.0
 PERS_MIN             = 2.0
@@ -522,11 +564,12 @@ def send_timed_hits(osc, msgs, governor_now_s, wall_now_s):
     return n
 
 
-def dispatch_controller_event(ev, voices, binding, tracked, rave=None):
+def dispatch_controller_event(ev, voices, binding, tracked, rave=None, lead=None):
     """
     Some events need the BindingManager (lifecycle changes); the rest go
     straight to VoiceManager.dispatch. v4.11: RAVE_* events go to the RAVE
-    layer and never reach the voice pool.
+    layer and never reach the voice pool. v4.15: RAVE_LEAD_* events go to
+    the lead lanes.
     """
     if ev.type == CREATE_EMPTY:
         binding.request_create_empty()
@@ -544,6 +587,14 @@ def dispatch_controller_event(ev, voices, binding, tracked, rave=None):
     if ev.type in (MODE_TOGGLE, OCTAVE_UP, OCTAVE_DOWN):
         return
     if ev.type == QUIT:
+        return
+    # v4.15: RAVE lead-lane events
+    if str(ev.type).startswith("RAVE_LEAD_"):
+        if lead is not None:
+            if lead.handle_controller_event(ev):
+                print(f"[RAVE lead] {lead.last_msg}")
+        else:
+            print("[RAVE lead] lanes not installed (--no-lead or --no-rave)")
         return
     # v4.11: RAVE tab events
     if str(ev.type).startswith("RAVE_"):
@@ -579,6 +630,9 @@ def main():
     # v4.13
     use_stable      = STABLE_TRACKER and "--no-stable-tracker" not in sys.argv
     rave_on         = RAVE_ON_AT_START or "--rave-on" in sys.argv
+    # v4.15
+    use_lead        = use_rave and LEAD_LAYER and "--no-lead" not in sys.argv
+    lead_on         = LEAD_ON_AT_START or "--lead-on" in sys.argv
 
     # ── Load or create LampProfile ────────────────────────────────────────
     profile = LampProfile.load(PROFILE_PATH) if not force_calibrate else None
@@ -697,6 +751,9 @@ def main():
             if use_rave:
                 print( "   RAVE:        home row = model on/off · space = layer on/off")
                 print( "                 up/dn = mix · Z all off · R re-read status · TAB back")
+            if use_lead:
+                print( "   RAVE lead:   SHIFT+model key = lead model · V = lanes on/off")
+                print( "                 [ ] = lead mix · , . = lanes (model instances)")
         except Exception as exc:
             print(f"[Startup] Keyboard controller failed: {exc}")
             keyboard = None
@@ -736,7 +793,8 @@ def main():
     )
     print(f"[Startup] Synth palette: {palette.name}  "
           f"space={'on' if rig.master is not None else 'off'}  "
-          f"presound={'on' if rig.presound is not None else 'off'}  ('x' = space bypass)")
+          f"presound={'on' if rig.presound is not None else 'off'}  "
+          f"('x' = space bypass, 'p' = rich/classic, 'k' = respawn space)")
 
     # ── v4.11 RAVE timbre transfer ────────────────────────────────────────
     # Installed AFTER the rig so the split and the model nodes can be placed
@@ -761,6 +819,26 @@ def main():
     else:
         print("[Startup] RAVE layer: not installed (--no-rave)")
 
+    # ── v4.15 RAVE lead voices ────────────────────────────────────────────
+    # Installed AFTER the RAVE layer: the lane taps go just before its split
+    # (node 910), the lead model nodes before the master. Requires
+    # blob_synth_rave_lead.scd (the taps) and blob_synth_rave.scd (the
+    # models) to have been evaluated; without the taps every voice simply
+    # stays on bus 0 as before.
+    lead = None
+    if use_lead and rave is not None:
+        lead = rave_lead.install(
+            voices, rave,
+            master_node=rig.master.node_id if rig.master is not None else None,
+            enabled=lead_on, model_key=LEAD_MODEL, mix=LEAD_MIX, lanes=LEAD_LANES)
+        if keyboard is not None:
+            keyboard.enable_rave_tab(lead.panel(rave.panel_lines), rave_layer.RAVE_MODEL_KEYS)
+        print(f"[Startup] RAVE lead lanes: {'on' if lead.enabled else 'off'}  "
+              f"{lead.n_lanes} lane(s) x {lead.model_key}  mix {lead.mix:.2f}  "
+              f"('l' = on/off, RAVE tab: SHIFT+key model, V on/off, [ ] mix, , . lanes)")
+    elif use_rave:
+        print("[Startup] RAVE lead lanes: not installed (--no-lead)")
+
     start_time     = time.time()
     frame_count    = 0
     last_blobs     = []   # most recent detection result (overlay continuity)
@@ -774,8 +852,8 @@ def main():
     show_hud      = True
 
     print("[OpenCV window keys] q=quit  m=tree  t=track  f=flow"
-          "  c=masks  o=contours  v=HUD  n=melody  x=space-bypass  a=rave"
-          "  b=rebaseline-bg  w=rebaseline-warm  r=show-reference  [/] persistence")
+          "  c=masks  o=contours  v=HUD  n=melody  x=space-bypass  k=space-respawn  p=palette  a=rave"
+          "  l=rave-lead  b=rebaseline-bg  w=rebaseline-warm  r=show-reference  [/] persistence")
     quit_requested = False
 
     try:
@@ -895,7 +973,8 @@ def main():
                         if ev.type == QUIT:
                             quit_requested = True
                             continue
-                        dispatch_controller_event(ev, voices, binding, tracked, rave=rave)
+                        dispatch_controller_event(ev, voices, binding, tracked,
+                                                  rave=rave, lead=lead)
 
                 # ── 6. Per-frame voice work (routing, smooth, send) ──────
                 voices.process_frame(tracked)
@@ -929,6 +1008,22 @@ def main():
                         if not getattr(main, "_rave_warned", False):
                             print(f"  ! rave layer error: {exc}")
                             main._rave_warned = True
+
+                # ── 6e. v4.15: RAVE lead lanes ───────────────────────────
+                # After process_frame (this frame's node ids, a respawned
+                # voice's new node) and after rave.update (the input gain and
+                # model status it shares). Re-weighs the predominant voices
+                # from ScoreState (persistence with the governor off), moves
+                # nodes in / out of the lanes and pushes the crossfades.
+                if lead is not None:
+                    try:
+                        for line in lead.update(voices.score_state if use_governor else None,
+                                                tracked):
+                            print(f"  ~ lead {line}")
+                    except Exception as exc:
+                        if not getattr(main, "_lead_warned", False):
+                            print(f"  ! rave lead error: {exc}")
+                            main._lead_warned = True
 
                 # ── 7. Log lifecycle events ──────────────────────────────
                 for event in tracker.events:
@@ -987,17 +1082,19 @@ def main():
                              "F": show_flow,  "C": show_masks,
                              "O": show_contours, "V": show_hud,
                              "N": melody.enabled,
-                             "A": rave is not None and rave.enabled},   # v4.11
+                             "A": rave is not None and rave.enabled,    # v4.11
+                             "L": lead is not None and lead.enabled},   # v4.15
                             detector.pers_thresh,
                             extra=melody.hud_line()
                                   + (f"  {tracker.hud_line()}" if use_stable else ""),
                             extra2=rig.hud_line()
-                                   + (f"  {rave.hud_line()}" if rave is not None else ""))
+                                   + (f"  {rave.hud_line()}" if rave is not None else "")
+                                   + (f"  {lead.hud_line()}" if lead is not None else ""))
 
                 draw_voice_hud(overlay, voices, keyboard, binding,
                                show_hud=show_hud)
 
-                cv2.imshow("Audible Lava v4.13 (MPE)", overlay)
+                cv2.imshow("Audible Lava v4.15 (MPE)", overlay)
 
                 # v4.9.6: the frozen background reference -- the "empty lamp"
                 # image every frame is differenced against. Shown next to the
@@ -1056,6 +1153,15 @@ def main():
                               f"{'BYPASSED' if rig.toggle_master_bypass() else 'active'}")
                     else:
                         print("[Space] master insert not installed (--no-space)")
+                elif key == ord("p"):                           # v4.10.4 / v4.14.1
+                    pal, moved = palette_switch.switch_palette(rig, voices, tracked)
+                    print(palette_switch.describe(pal, moved))
+                elif key == ord("k"):                           # v4.10.3
+                    if rig.master is not None:
+                        rig.master.respawn()
+                        print("[Space] master insert respawned")
+                    else:
+                        print("[Space] master insert not installed (--no-space)")
                 elif key == ord("a"):                           # v4.11
                     if rave is not None:
                         rave.toggle_enabled()
@@ -1063,6 +1169,12 @@ def main():
                               f"{', '.join(m.key for m in rave.active_models()) or 'none'}")
                     else:
                         print("[RAVE] layer not installed (--no-rave)")
+                elif key == ord("l"):                           # v4.15
+                    if lead is not None:
+                        lead.toggle_enabled()
+                        print(f"[RAVE lead] {lead.last_msg}")
+                    else:
+                        print("[RAVE lead] lanes not installed (--no-lead or --no-rave)")
                 elif key == ord("]"):
                     detector.pers_thresh = min(
                         detector.pers_thresh + PERS_STEP, PERS_MAX)
@@ -1113,8 +1225,14 @@ def main():
         # the fades keep passing to the master.
         if rave is not None:
             rave.close()
+        # v4.15: gate the lead models and make the lanes transparent; the taps
+        # stay until the fades are through (voices between them pass unchanged).
+        if lead is not None:
+            lead.close()
         time.sleep(3.5)
         rig.close()
+        if lead is not None:
+            lead.free_taps()
         if rave is not None:
             rave.free_split()
         cap.release()

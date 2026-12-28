@@ -84,6 +84,7 @@
 //init
 s.options.sampleRate         = 48000;
 s.options.numInputBusChannels = 0;
+//s.options.outDevice = "Pebble V3";
 s.boot;
 
 s.waitForBoot({

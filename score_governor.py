@@ -1,4 +1,4 @@
-# score_governor.py -- Audible Lava / DSO v4.9.5
+# score_governor.py -- Audible Lava / DSO v4.16
 # Topological score grammar: the governor layer.
 #
 # Reads (never writes): tracked blobs, the corrected merge tree, the H0
@@ -51,6 +51,42 @@
 #                        the rhythm cannot flip frame to frame.
 #   * EDIT surface       gov.grouping.reset_learning restores the phrase
 #                        prior live (controller `g` family, `r` key).
+#
+# v4.16 -- settings that did nothing, and roles that governed nothing
+# -------------------------------------------------------------------
+#   * schema             the schema bias was given the raw conditional
+#                        entropy in BITS where it expects the 0-1 ambiguity
+#                        (above 1.4 bits the "plateau" schema got a negative
+#                        probability), and last frame's tension. The schema
+#                        step now runs after tension and ambiguity are
+#                        computed and passes both, normalised.
+#   * meter.temperature  only shaped the meter posterior, which nothing read.
+#                        The posterior's confidence now scales the clock's
+#                        elastic pull: a meter that is unsure of itself pulls
+#                        onsets toward its grid less (meter.confidence_pull,
+#                        0 = the old behaviour).
+#   * content_fit        read sounding_pcs, which nothing ever set, so it
+#                        returned a constant. It now reads the pitch classes
+#                        the voices sounded last frame (score_freq_hz), each
+#                        weighted by its blob's harmony role weight.
+#   * density_ceiling    was computed and never used. It now caps the
+#                        EXPECTED ornamental hits per bar across all blobs
+#                        (an extra degrade when the layer would exceed it;
+#                        patterns.density_cap, 0 = off).
+#   * roles.init         was never read. roles.init.<role> is now the share of
+#                        its own score a newly seen contributor carries in that
+#                        role, ramping to 1 over roles.init_secs (default 1 =
+#                        full weight at once, the old behaviour).
+#   * roles.temperature  can be overridden per role with
+#                        roles.temperatures.<role> (role_temperature()).
+#   * roles              previously only meter (which tempo) and, through
+#                        score_role_weight, routing used role weights. Now the
+#                        grouping role weights lifecycle cues (an event from a
+#                        blob near the merge-tree root counts fully, one from a
+#                        leaf-level blob partly) and the prolongation role
+#                        adds a baseline-neutral erraticness term to tension
+#                        (prolongation.rules.erratic). roles.govern (0..1,
+#                        default 1) scales both; 0 restores v4.15.
 
 from __future__ import annotations
 
@@ -107,6 +143,7 @@ class ScoreState:
     elastic: float = 0.5
     meter_source: str = ""
     kuramoto: float = 0.0
+    meter_confidence: float = 1.0           # v4.16: 0 = uniform posterior, 1 = certain
     # time-span
     prominence: Dict[int, float] = field(default_factory=dict)      # blob id -> [0,1]
     prominence_rank: Dict[int, float] = field(default_factory=dict) # 1.0 = head
@@ -116,6 +153,7 @@ class ScoreState:
     density_ceiling: int = 8
     # prolongational
     tension: float = 0.0
+    erratic_dev: float = 0.0                # v4.16: prolongation-role erraticness, -1..1
     ambiguity: float = 0.0
     surprisal: float = 0.0
     hazard: float = 0.0
@@ -279,7 +317,15 @@ def size_license(ev, c):
 
 @rule("harmony", 1.0, "Fit to recently sounded pitch content (chord tones present in the texture).")
 def content_fit(ev, c):
-    pcs = ev["sounding_pcs"]
+    # v4.16: weighted form. sounding_pc_weights maps pitch class -> weight
+    # (the harmony role weight of the blob sounding it); the plain list
+    # sounding_pcs is the fallback (set_sounding_pcs). Neither -> neutral 0.6.
+    w = ev.get("sounding_pc_weights") or {}
+    tot = sum(w.values())
+    if tot > 0:
+        hit = sum(v for pc, v in w.items() if pc in c["pcs"])
+        return 0.3 + 0.7 * hit / tot
+    pcs = ev.get("sounding_pcs") or []
     if not pcs:
         return 0.6
     hit = sum(1 for pc in pcs if pc in c["pcs"])
@@ -375,9 +421,15 @@ DEFAULT_WEIGHTS: Dict[str, Any] = {
     "_version": 3,
     "_doc": "Hand-set initial weights. Edit before running; live edits from the EDIT surface "
             "(SET_PARAM 'gov.<module>.<key>') are mirrored to governor_runtime.json.",
+    # v4.16: init.<role> is the share of its own score a NEW contributor
+    # carries in that role, ramping to 1 over init_secs (1.0 = full weight at
+    # once). govern scales the grouping / prolongation role wiring (0 = v4.15).
+    # Per-role temperature: add "temperatures": {"<role>": T} (optional).
     "roles": {"temperature": 0.6,
               "virtual_signal_bias": 0.5,
-              "init": {"grouping": 1.0, "meter": 1.0, "timespan": 1.0, "prolongation": 1.0, "harmony": 1.0}},
+              "init": {"grouping": 1.0, "meter": 1.0, "timespan": 1.0, "prolongation": 1.0, "harmony": 1.0},
+              "init_secs": 3.0,
+              "govern": 1.0},
     # v4.4: grouping is an event model. commit_threshold / switch_cost /
     # forget / temperature / the 1.5 s refractory / the regularity weight are
     # all GONE -- the learned Gamma hazard and the robust standardiser replace
@@ -395,20 +447,24 @@ DEFAULT_WEIGHTS: Dict[str, Any] = {
                  "min_cue_age_secs": 3.0, "pers_tau_secs": 3.0, "count_tau_secs": 2.0,
                  "rules": {"gap": 1.5, "change": 2.0, "saddle": 2.0, "changepoint": 2.5, "regime": 1.0,
                            "relational": 1.0, "coincidence": 1.5, "count_change": 1.0}},
+    # v4.16 confidence_pull: how much an unsure meter loosens the elastic pull
     "meter": {"switch_cost": 3.0, "forget": 0.98, "temperature": 1.0, "pf_mix": 0.5,
+              "confidence_pull": 0.5,
               "rules": {"periodicity": 2.0, "london_prior": 1.0, "cardinality": 1.0, "ratio_evidence": 1.0}},
     "meter_pf": {"n_particles": 150, "rules": {"onset_alignment": 2.0, "pf_continuity": 1.0, "pf_london": 0.5}},
     "timespan": {"smoothing": 0.9,
                  "rules": {"integrated_persistence": 1.0, "tree_depth": 1.0, "coupling": 0.8,
                            "recurrence": 0.6, "energy": 0.6, "surface": 1.2}},
     "prolongation": {"smoothing": 0.92,
-                     "rules": {"surprisal": 1.0, "w_equilibrium": 1.0, "ke": 0.8, "cond_entropy": 0.8}},
+                     "rules": {"surprisal": 1.0, "w_equilibrium": 1.0, "ke": 0.8, "cond_entropy": 0.8,
+                               "erratic": 0.8}},
     "harmony": {"switch_cost": 2.0, "forget": 0.95, "temperature": 0.8, "step_rate_gain": 4.0,
                 "rules": {"parsimony": 2.0, "step_gate": 2.0, "direction": 1.5, "size_license": 1.0,
                           "content_fit": 1.0}},
     "bocpd": {"hazard": 0.0083, "signals": ["ke", "occupancy_entropy", "flux", "pair_dist_var", "coherence"]},
-    # v4.9.3 pattern-layer smoothing (seconds)
-    "patterns": {"tau_secs": 3.0},
+    # v4.9.3 pattern-layer smoothing (seconds); v4.16 density_cap 1 = the
+    # density ceiling limits expected ornamental hits per bar, 0 = off
+    "patterns": {"tau_secs": 3.0, "density_cap": 1.0},
 }
 
 
@@ -521,6 +577,11 @@ class ScoreGovernor:
         self.n_cues_gated = 0                         # lifecycle events dropped by the age gate
         # ── v4.9.3 pattern-layer smoothing: blob id -> {area, pers, elong, period}
         self._pat_ema: Dict[int, Dict[str, float]] = {}
+        # ── v4.16 role / setting wiring state
+        self._contrib_first_seen: Dict[str, float] = {}   # role contributor -> governor time first scored
+        self._contrib_last_seen: Dict[str, float] = {}
+        self.last_lifecycle_cue = 0.0                     # weighted lifecycle cue, last frame
+        self.last_density: Dict[str, float] = {"expected": 0.0, "ceiling": 0.0, "extra_degrade": 0.0}
 
     # -- utilities ----------------------------------------------------------
     def _z(self, name: str, v: float, alpha: float = 0.02, clip_sigma: float = 3.0) -> float:
@@ -557,6 +618,26 @@ class ScoreGovernor:
         self.sounding_pcs = list(pcs)
 
     # -- role weights (softmax; no election) ---------------------------------
+    def role_temperature(self, role: str) -> float:
+        """Softmax temperature for one role (v4.16): roles.temperatures.<role>
+        if set in the weights file, else roles.temperature."""
+        T = self.weights.get("roles.temperature", DEFAULT_WEIGHTS["roles"]["temperature"])
+        return float(max(self.weights.get(f"roles.temperatures.{role}", T), 1e-3))
+
+    def roles_govern(self) -> float:
+        """roles.govern in [0, 1] (v4.16): scales the grouping-role cue
+        weighting, the prolongation-role tension term and the harmony-role
+        weighting of sounding pitch classes. 0 = v4.15 behaviour."""
+        return float(np.clip(self.weights.get("roles.govern", DEFAULT_WEIGHTS["roles"]["govern"]), 0.0, 1.0))
+
+    def _role_share(self, role: str, key: str) -> float:
+        """N * w for contributor `key` in `role` (1.0 = an average share),
+        from last frame's role weights; 1.0 if the contributor is unknown."""
+        w = self.roles.get(role, {})
+        if key not in w or not w:
+            return 1.0
+        return float(len(w) * w[key])
+
     def _role_scores(self, blobs, summ: SystemSummary, depth_of: Dict[int, int], max_depth: int) -> Dict[str, Dict[str, float]]:
         """Per-contributor raw score for each role. Contributors are blobs
         (by id) plus system-level virtual signals ('sys:ke', ...)."""
@@ -584,9 +665,13 @@ class ScoreGovernor:
         return scores
 
     def _update_roles(self, scores: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, float]]:
-        T = self.weights.get("roles.temperature", 0.6)
+        init_secs = max(self.weights.get("roles.init_secs", DEFAULT_WEIGHTS["roles"]["init_secs"]), 1e-6)
         out: Dict[str, Dict[str, float]] = {}
         for role, sc in scores.items():
+            T = self.role_temperature(role)
+            # v4.16: roles.init.<role> -- share of its own score a newly seen
+            # contributor carries, ramping linearly to 1 over init_secs.
+            init = float(np.clip(self.weights.get(f"roles.init.{role}", 1.0), 0.0, 1.0))
             ema = self.role_scores_ema.setdefault(role, {})
             for k in list(ema):
                 if k not in sc:
@@ -594,6 +679,10 @@ class ScoreGovernor:
                     if ema[k] < 1e-3:
                         del ema[k]
             for k, v in sc.items():
+                born = self._contrib_first_seen.setdefault(k, self.t)
+                self._contrib_last_seen[k] = self.t
+                if init < 1.0:
+                    v = v * (init + (1.0 - init) * min(1.0, (self.t - born) / init_secs))
                 ema[k] = 0.85 * ema.get(k, v) + 0.15 * v
             keys = list(ema)
             if keys:
@@ -734,6 +823,52 @@ class ScoreGovernor:
             return born is not None and (self.t - born) >= min_age
         return True
 
+    def lifecycle_cue(self, cue_tuples: Sequence[tuple]) -> float:
+        """Weight of this frame's lifecycle cue (v4.16), in [0, 1].
+
+        Previously any gated lifecycle event counted as one full cue. Now it
+        counts by the grouping role of the blob it concerns (event[1]: the
+        dying, retired or split blob): N * w_grouping, capped at 1, so an
+        event from a blob near the merge-tree root counts fully and one from
+        a leaf-level blob partly. With no merge tree every blob scores the
+        same, N * w = 1, and nothing changes. roles.govern blends toward the
+        old all-or-nothing cue."""
+        if not cue_tuples:
+            return 0.0
+        g = self.roles_govern()
+        best = 0.0
+        for e in cue_tuples:
+            share = self._role_share("grouping", str(e[1])) if len(e) > 1 else 1.0
+            best = max(best, min(1.0, share))
+        return float((1.0 - g) + g * best)
+
+    def sounding_pc_weights(self, blobs) -> Dict[int, float]:
+        """Pitch classes the voices sounded last frame (v4.16), read from
+        score_freq_hz (stamped by voice_manager), each weighted by its blob's
+        harmony role share N * w (blended toward 1 by roles.govern)."""
+        g = self.roles_govern()
+        out: Dict[int, float] = {}
+        for b in blobs:
+            f = float(getattr(b, "score_freq_hz", 0.0) or 0.0)
+            if f <= 0.0:
+                continue
+            pc = int(round(69 + 12 * math.log2(f / 440.0))) % 12
+            wt = (1.0 - g) + g * self._role_share("harmony", str(b.id))
+            out[pc] = out.get(pc, 0.0) + max(wt, 0.0)
+        return out
+
+    def meter_confidence(self) -> float:
+        """How sure the meter beam is of its committed candidate (v4.16):
+        0 when its posterior is uniform, 1 when all mass is on the committed
+        one. The posterior is softmax(V / meter.temperature), so this is
+        what makes meter.temperature do something."""
+        post = self.meter.posterior
+        n = len(post)
+        if n <= 1 or self.meter.committed_idx < 0:
+            return 1.0
+        p = float(post[self.meter.committed_idx])
+        return float(np.clip((p - 1.0 / n) / (1.0 - 1.0 / n), 0.0, 1.0))
+
     def _update_effective_count(self, blobs, dt: float) -> float:
         """Persistence-gated effective blob count and its 2 s smoothing.
         Each blob's persistence is averaged with time constant pers_tau_secs
@@ -786,6 +921,9 @@ class ScoreGovernor:
                 self.first_seen.pop(bid, None)
                 self._last_seen.pop(bid, None)
                 self._pers_ema.pop(bid, None)
+            for k in [k for k, v in self._contrib_last_seen.items() if self.t - v > 30.0]:
+                self._contrib_first_seen.pop(k, None)
+                self._contrib_last_seen.pop(k, None)
         count_smooth = self._update_effective_count(blobs, dt)
         s.count_smooth = float(count_smooth)
 
@@ -797,7 +935,8 @@ class ScoreGovernor:
         # events
         ev_names = [e[0] for e in tracker_events]
         # v4.9.3: only events from blobs older than min_cue_age_secs are cues
-        cue_events = [e[0] for e in tracker_events if self.event_counts_as_cue(e)]
+        cue_tuples = [e for e in tracker_events if self.event_counts_as_cue(e)]
+        cue_events = [e[0] for e in cue_tuples]
         self.n_cues_gated += len(ev_names) - len(cue_events)
         for b in blobs:                                 # turnaround onsets for meter evidence
             d = getattr(b, "direction", None)
@@ -836,10 +975,13 @@ class ScoreGovernor:
                 bocpd_p[name] = det.update(sig_vals[name])
         bocpd_max = max(bocpd_p.values()) if bocpd_p else 0.0
 
+        # v4.16: the lifecycle cue is weighted by the grouping role of the
+        # blob it concerns (lifecycle_cue); every other cue is all-or-nothing.
+        self.last_lifecycle_cue = self.lifecycle_cue(cue_tuples)
         cues = [abs(ke_z) > 2, abs(occ_z) > 2, abs(flux_z) > 2, bocpd_max > 0.3, saddle_strength > 0.2,
-                bool(cue_events), ce_z > 2, wd_z > 2, com_cross > 0, collin_event > 0,
+                self.last_lifecycle_cue, ce_z > 2, wd_z > 2, com_cross > 0, collin_event > 0,
                 abs(count_z) > 2]
-        n_cues = float(sum(cues))
+        n_cues = float(sum(float(c) for c in cues))
 
         # -- grouping (v4.4 hazard x evidence event model) ------------------------
         gev = {"t": self.t, "dt": dt, "since_boundary": self.t - self.last_boundary_t,
@@ -861,10 +1003,7 @@ class ScoreGovernor:
             s.boundary_depth = d.depth
             self.boundary_intervals.append(self.t - self.last_boundary_t)
             self.last_boundary_t = self.t
-            self.schema.bias_from_state(self.tension, summ.cond_entropy, cue_events + ["boundary"])
-            s.schema = self.schema.next()
-        else:
-            s.schema = self.schema.current
+        # v4.16: the schema step moved below, after tension and ambiguity
         s.time_since_boundary = self.t - self.last_boundary_t
         s.phrase_position = float(min(1.0, s.time_since_boundary / max(self.grouping.phrase_mean, 1e-6)))
 
@@ -915,7 +1054,12 @@ class ScoreGovernor:
         period = (1 - mix) * beam_period + mix * est.get("period", beam_period)
         self.clock.set_period(period, self.t)
         self.clock.set_meter(mc["beats"] if mc else 4)
-        self.clock.set_elastic(0.15 + 0.85 * s.kuramoto)
+        # v4.16: an unsure meter pulls onsets toward its grid less. Confidence
+        # comes from the meter posterior, so meter.temperature now matters.
+        s.meter_confidence = self.meter_confidence()
+        c_pull = float(np.clip(self.weights.get("meter.confidence_pull",
+                                                DEFAULT_WEIGHTS["meter"]["confidence_pull"]), 0.0, 1.0))
+        self.clock.set_elastic((0.15 + 0.85 * s.kuramoto) * (1.0 - c_pull * (1.0 - s.meter_confidence)))
         s.period_s, s.beats_per_bar = self.clock.p.period_s, self.clock.p.beats_per_bar
         s.beat_phase, s.bar_phase, s.elastic = self.clock.beat_phase(self.t), self.clock.bar_phase(self.t), self.clock.p.elastic
         s.meter_source = best_sig or "blobs"
@@ -927,7 +1071,22 @@ class ScoreGovernor:
                  + wp("ke", 0.8) * min(1.0, summ.ke_total / st.ke_ref)
                  + wp("cond_entropy", 0.8)
                  * self.state_tracker.markov.normalised_conditional_entropy(summ.symbol))
-        raw_t /= max(wp("surprisal", 1.0) + wp("w_equilibrium", 1.0) + wp("ke", 0.8) + wp("cond_entropy", 0.8), 1e-6)
+        w_sum = wp("surprisal", 1.0) + wp("w_equilibrium", 1.0) + wp("ke", 0.8) + wp("cond_entropy", 0.8)
+        raw_t /= max(w_sum, 1e-6)
+        # v4.16: prolongation role. The erraticness of whoever governs
+        # prolongation (role-weighted permutation entropy / spectral
+        # flatness), z-scored against its own running baseline, nudges
+        # tension up or down. Baseline-neutral: its long-run mean is ~0, so
+        # it adds variation without shifting the tension level.
+        w_e = wp("erratic", DEFAULT_WEIGHTS["prolongation"]["rules"]["erratic"])
+        g_roles = self.roles_govern()
+        wr = self.roles.get("prolongation", {})
+        ema_p = self.role_scores_ema.get("prolongation", {})
+        if wr:
+            E = sum(w * ema_p.get(k, 0.0) for k, w in wr.items())
+            s.erratic_dev = float(np.clip(self._z("erratic", E) / 3.0, -1.0, 1.0))
+        if w_e > 0.0 and g_roles > 0.0:
+            raw_t = float(np.clip(raw_t + g_roles * w_e / max(w_sum + w_e, 1e-6) * s.erratic_dev, 0.0, 1.0))
         sm = self.weights.get("prolongation.smoothing", 0.92)
         self.tension = sm * self.tension + (1 - sm) * raw_t
         s.tension, s.surprisal = float(self.tension), float(summ.surprisal)
@@ -935,6 +1094,13 @@ class ScoreGovernor:
         # The old divisor saturated at 1.0 on every frame, freezing chord
         # cardinality, density ceiling, gravitation and one tension term.
         s.ambiguity = self.state_tracker.markov.normalised_conditional_entropy(summ.symbol)
+        # v4.16: schema succession on a boundary, with THIS frame's tension and
+        # the normalised ambiguity (was last frame's tension and raw bits).
+        if s.boundary:
+            self.schema.bias_from_state(s.tension, s.ambiguity, cue_events + ["boundary"])
+            s.schema = self.schema.next()
+        else:
+            s.schema = self.schema.current
         # hazard: rising probability of a lifecycle event as the mean gap is approached
         gap = self.t - self.last_event_t
         self.hazard_stats["mean_gap"] = 0.995 * self.hazard_stats["mean_gap"] + 0.005 * gap
@@ -947,7 +1113,9 @@ class ScoreGovernor:
             grad = float(np.clip((np.mean(w_eq_hist[-5:]) - np.mean(w_eq_hist[:5])) * 20.0, -1, 1))
         self.walker.budget += summ.w_diagram * self.weights.get("harmony.step_rate_gain", 4.0) * dt
         hev = {"step_budget": self.walker.budget, "equilibrium_gradient": grad, "tension": s.tension,
-               "surprisal_norm": surpr_norm, "sounding_pcs": self.sounding_pcs}
+               "surprisal_norm": surpr_norm, "sounding_pcs": self.sounding_pcs,
+               # v4.16: what the voices actually sounded, by harmony role
+               "sounding_pc_weights": self.sounding_pc_weights(blobs)}
         hc = self.harmony.update(hev)
         if hc and hc["triad"] != self.walker.current:
             self.walker.current, self.walker.last_op = hc["triad"], hc["op"]
@@ -1008,6 +1176,8 @@ class ScoreGovernor:
                 "meter_pf": self.meter_pf, "harmony": self.harmony}.get(name)
 
     def default_weight(self, path: str) -> float:
+        if path.startswith("roles.temperatures."):   # v4.16: falls back to the global temperature
+            return float(self.weights.get("roles.temperature", DEFAULT_WEIGHTS["roles"]["temperature"]))
         node: Any = DEFAULT_WEIGHTS
         for k in path.split("."):
             if not isinstance(node, dict) or k not in node:
@@ -1043,7 +1213,11 @@ class ScoreGovernor:
                      "switch_cost": (0.0, 10.0),
                      "forget": (0.5, 1.0), "temperature": (0.05, 5.0), "pf_mix": (0.0, 1.0),
                      "smoothing": (0.0, 0.999), "virtual_signal_bias": (0.0, 3.0),
-                     "step_rate_gain": (0.0, 40.0), "n_particles": (16.0, 1000.0)}
+                     "step_rate_gain": (0.0, 40.0), "n_particles": (16.0, 1000.0),
+                     # v4.16
+                     "govern": (0.0, 1.0), "init_secs": (0.0, 30.0), "confidence_pull": (0.0, 1.0),
+                     "density_cap": (0.0, 1.0), "grouping": (0.0, 1.0), "meter": (0.0, 1.0),
+                     "timespan": (0.0, 1.0), "prolongation": (0.0, 1.0), "harmony": (0.0, 1.0)}
     RULE_BOUNDS = (0.0, 10.0)
 
     def handle_controller_event(self, ev) -> bool:
@@ -1083,7 +1257,10 @@ class ScoreGovernor:
                 return True                       # addressed to us, no-op
             value = self.get_weight(path) + float(v) if extras.get("relative") else float(v)
 
-        leaf = key.split(".")[-1] if key else ""
+        parts = key.split(".") if key else [""]
+        leaf = parts[-1]
+        if len(parts) >= 2 and parts[-2] == "temperatures":     # v4.16 per-role temperature
+            leaf = "temperature"
         lo, hi = (self.RULE_BOUNDS if key.startswith("rules.")
                   else self.WEIGHT_BOUNDS.get(leaf, (-1e6, 1e6)))
         value = max(lo, min(hi, value))
@@ -1108,6 +1285,13 @@ class ScoreGovernor:
             "grouping": self.grouping.state(), "meter": self.meter.state(),
             "meter_pf": self.meter_pf.state(), "harmony": self.harmony.state(),
             "roles": {r: {k: round(v, 3) for k, v in w.items()} for r, w in self.roles.items()},
+            # v4.16
+            "role_temperatures": {r: round(self.role_temperature(r), 3) for r in ROLES},
+            "roles_govern": round(self.roles_govern(), 3),
+            "meter_confidence": round(s.meter_confidence, 3),
+            "erratic_dev": round(s.erratic_dev, 3),
+            "lifecycle_cue": round(self.last_lifecycle_cue, 3),
+            "density": {k: round(v, 3) for k, v in self.last_density.items()},
             "last_edit": (f"{self.last_edit[0]} = {self.last_edit[1]:.3f}" if self.last_edit else None),
             "prominence": {str(k): round(v, 3) for k, v in s.prominence.items()},
         }
@@ -1158,6 +1342,12 @@ class ScoreGovernor:
         """
         from pattern_language import euclid, apply_spec
         s = s or self.state
+        k, n, rot, spec = self._pattern_parts(blob, s)
+        return apply_spec(euclid(k, n, rot), spec), spec
+
+    def _pattern_parts(self, blob, s: ScoreState):
+        """(k, n, rotation, spec) of a blob's ornamental pattern (v4.16 split
+        out of pattern_for_blob so tick_patterns can estimate density)."""
         f = self._pattern_features(blob)
         # Normalised against RUNNING maxima, not fixed constants: a fixed
         # 20000 px divisor put typical 3000 px blobs at area_n = 0.15, i.e.
@@ -1187,7 +1377,21 @@ class ScoreGovernor:
             spec.append(("ply", 2))
         if s.tension > 0.7:
             spec.append(("fast", 2))
-        return apply_spec(euclid(k, n, rot), spec), spec
+        return k, n, rot, spec
+
+    @staticmethod
+    def expected_hits_per_bar(k: int, n: int, spec, beats_per_bar: int) -> float:
+        """Expected hits per bar of an ornamental pattern (v4.16): E(k, n)
+        stretched to n beats is k * bpb / n hits per bar, thinned by degrade,
+        doubled by ply(2) and by fast(2)."""
+        e = k * max(1, int(beats_per_bar)) / max(n, 1)
+        for item in spec:
+            name = item[0]
+            if name == "degrade":
+                e *= max(0.0, 1.0 - float(item[1]))
+            elif name in ("ply", "fast"):
+                e *= float(item[1])
+        return e
 
     def tick_patterns(self, blobs, voice_of=None, now_s: Optional[float] = None) -> list:
         """Render the pattern layer for the look-ahead window and return the
@@ -1211,11 +1415,29 @@ class ScoreGovernor:
         for bid in [k for k in self._pat_ema if k not in alive]:
             self._pat_ema.pop(bid, None)
         out = []
+        # v4.16: build every active blob's ornamental pattern first, so the
+        # density ceiling can cap the layer's EXPECTED hits per bar. When the
+        # sum exceeds s.density_ceiling every pattern gets the same extra
+        # degrade q = 1 - ceiling / expected (deterministic per position and
+        # blob, like the existing degrade), so the cap holds on average.
+        from pattern_language import euclid, apply_spec, degrade
+        active = []
         for b in blobs:
             slot = voice_of(b.id) if voice_of else 0
             if slot is None:
                 continue
-            pat, spec = self.pattern_for_blob(b, s)
+            k, n, rot, spec = self._pattern_parts(b, s)
+            active.append((b, slot, k, n, rot, spec))
+        expected = sum(self.expected_hits_per_bar(k, n, spec, s.beats_per_bar)
+                       for _, _, k, n, _, spec in active)
+        cap_on = self.weights.get("patterns.density_cap", DEFAULT_WEIGHTS["patterns"]["density_cap"]) >= 0.5
+        ceiling = float(max(s.density_ceiling, 1))
+        q = (1.0 - ceiling / expected) if (cap_on and expected > ceiling) else 0.0
+        self.last_density = {"expected": float(expected), "ceiling": ceiling, "extra_degrade": float(q)}
+        for b, slot, k, n, rot, spec in active:
+            pat = apply_spec(euclid(k, n, rot), spec)
+            if q > 0.0:
+                pat = degrade(q, 104729 + int(b.id))(pat)
             rank = s.prominence_rank.get(b.id, 0.5)
             # Ornamental voices (low rank) get the busier hit layer; heads keep
             # the sustained voice, which is the Schenkerian reading made audible.

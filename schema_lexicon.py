@@ -1,4 +1,12 @@
-# schema_lexicon.py -- Audible Lava / DSO v4.2
+# schema_lexicon.py -- Audible Lava / DSO v4.2 (v4.16: bias inputs clamped)
+#
+# v4.16: bias_from_state() clamps tension and ambiguity to [0, 1] and bias()
+# never applies a negative factor. The governor used to pass the conditional
+# entropy in BITS as `ambiguity`; above 1.4 bits the "sparse" factor
+# 1.4 - ambiguity went negative, giving "plateau" a negative probability, so
+# it could never be chosen and next() could fall through the row. The
+# governor now passes the normalised ambiguity; the clamps make the lexicon
+# safe whatever it is given.
 # Schema lexicon: the pattern layer lifted from rhythm to voice-leading frames.
 #
 #   Schema = (melodic degree contour, bass degree contour,
@@ -130,16 +138,24 @@ class SchemaMarkov:
         self.table = {a: dict(r) for a, r in self.base.items()}
 
     def bias(self, tag: str, factor: float) -> None:
+        factor = max(0.0, float(factor))           # v4.16: never a negative probability
         for a, row in self.table.items():
             for b in row:
                 if tag in LEXICON[b].tags:
                     row[b] *= factor
             z = sum(row.values())
+            if z <= 0.0:                           # every candidate zeroed: keep the base row
+                row.update(self.base[a])
+                continue
             for b in row:
                 row[b] /= z
 
     def bias_from_state(self, tension: float, ambiguity: float, events: Sequence[str] = ()) -> None:
-        """Governor reweighting from ScoreState-like quantities."""
+        """Governor reweighting from ScoreState-like quantities. `tension`
+        and `ambiguity` are 0-1 (ScoreState.tension / .ambiguity); values
+        outside are clamped (v4.16)."""
+        tension = min(1.0, max(0.0, float(tension)))
+        ambiguity = min(1.0, max(0.0, float(ambiguity)))
         self.reset_bias()
         self.bias("tension", 0.6 + 1.2 * tension)
         self.bias("resolving", 1.6 - 1.0 * tension)

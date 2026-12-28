@@ -1,5 +1,17 @@
 # controller.py -- Audible Lava / DSO v4.11 (MPE Edition)
 #
+# v4.16: six governor parameters added to the g family -- roles.govern,
+# roles.init_secs, meter.temperature, meter.confidence_pull,
+# prolongation.rules.erratic, patterns.density_cap (score_governor.py v4.16).
+#
+# v4.15: lead-voice keys in the RAVE tab (rave_lead.py). SHIFT + a model key
+# makes that model the lead model (the one the predominant voices are heard
+# through, each in its own instance); V switches the lead lanes on/off; [ / ]
+# nudge the lead mix; , / . set how many lead lanes (model instances) run.
+# Without SHIFT the model keys toggle the full-mix bank exactly as before.
+# The key mapping is a pure function (rave_lead_event_for) so it is testable
+# without a display.
+#
 # v4.14: the RAVE tab keys nineteen models: the home row (a s d f g h j k l ;
 # ' \) for the first twelve, then q w e t y u i for the rest (r stays "re-read
 # status", z "all off", digits select slots). Models are listed best-first for
@@ -80,6 +92,11 @@ from typing import Callable, Optional, Protocol, Iterable
 #     RAVE_ALL_OFF      (no fields)
 #     RAVE_RELOAD       (no fields)   # re-read rave_status.json
 #
+#   RAVE lead voices (v4.15; handled by rave_lead, never by VoiceManager):
+#     RAVE_LEAD_TOGGLE  (no fields)   # lead lanes on/off
+#     RAVE_LEAD_MODEL   extras.index  # the model the lead lanes use
+#     RAVE_LEAD_SET     param, value  # "mix" | "lanes", relative delta
+#
 #   System:
 #     MODE_TOGGLE       (no fields; PERFORMANCE <-> EDIT <-> RAVE)
 #     QUIT              (no fields)
@@ -111,6 +128,10 @@ RAVE_TOGGLE       = "RAVE_TOGGLE"
 RAVE_SET          = "RAVE_SET"
 RAVE_ALL_OFF      = "RAVE_ALL_OFF"
 RAVE_RELOAD       = "RAVE_RELOAD"
+# v4.15
+RAVE_LEAD_TOGGLE  = "RAVE_LEAD_TOGGLE"
+RAVE_LEAD_MODEL   = "RAVE_LEAD_MODEL"
+RAVE_LEAD_SET     = "RAVE_LEAD_SET"
 
 
 @dataclass
@@ -171,6 +192,11 @@ class Controller(Protocol):
 #   left/right     input gain / x 1.41
 #   1..0           still select slot
 #   tab            return to PERFORMANCE
+#   lead voices (v4.15, rave_lead.py):
+#   shift + model key   make that model the lead model
+#   v              lead lanes on/off
+#   [ / ]          lead mix -/+ 0.05
+#   , / .          one lead lane (model instance) fewer / more
 #
 # This module imports pygame lazily so that the rest of the project can be
 # imported on machines without pygame installed (e.g. for unit tests).
@@ -184,6 +210,32 @@ RAVE_MODE        = "RAVE"           # v4.11
 # and the digits = slot select are never model keys).
 RAVE_MODEL_KEYS  = "asdfghjkl;'\\qwetyui"
 RAVE_MODEL_KINDS = ("on", "off", "missing", "failed", "unverified")
+
+# v4.15: lead-lane keys in the RAVE tab (none of them is a model key)
+RAVE_LEAD_KEYS   = "v[],."
+RAVE_LEAD_MIX_STEP = 0.05
+
+
+def rave_lead_event_for(ch: str, shift: bool,
+                        model_keys: str = RAVE_MODEL_KEYS) -> Optional["ControllerEvent"]:
+    """RAVE-tab key -> lead-lane ControllerEvent, or None if the key is not a
+    lead key (v4.15). SHIFT + model key selects the lead model; v, [ ], , .
+    work with or without SHIFT. Pure, so it is testable without pygame."""
+    if not ch:
+        return None
+    if shift and ch in model_keys:
+        return ControllerEvent(RAVE_LEAD_MODEL, extras={"index": model_keys.index(ch)})
+    if ch == "v":
+        return ControllerEvent(RAVE_LEAD_TOGGLE)
+    if ch in "[]":
+        return ControllerEvent(RAVE_LEAD_SET, param="mix",
+                               value=(-RAVE_LEAD_MIX_STEP if ch == "[" else RAVE_LEAD_MIX_STEP),
+                               extras={"relative": True})
+    if ch in ",.":
+        return ControllerEvent(RAVE_LEAD_SET, param="lanes",
+                               value=(-1.0 if ch == "," else 1.0),
+                               extras={"relative": True})
+    return None
 
 
 def rave_panel_layout(rows: list, width: int, height: int, *, top: int = 76,
@@ -275,7 +327,14 @@ EDIT_FAMILIES: dict[str, list[str]] = {
                 "gov.prolongation.rules.w_equilibrium",
                 "gov.harmony.step_rate_gain",
                 "gov.harmony.rules.direction",
-                "gov.timespan.rules.surface"],
+                "gov.timespan.rules.surface",
+                # v4.16: settings that used to do nothing, and the role switch
+                "gov.roles.govern",
+                "gov.roles.init_secs",
+                "gov.meter.temperature",
+                "gov.meter.confidence_pull",
+                "gov.prolongation.rules.erratic",
+                "gov.patterns.density_cap"],
 }
 
 # Per-parameter step size for arrow-key edits.
@@ -306,6 +365,13 @@ EDIT_STEP_FINE = {
     "gov.harmony.step_rate_gain":           0.25,
     "gov.harmony.rules.direction":          0.1,
     "gov.timespan.rules.surface":           0.1,
+    # v4.16
+    "gov.roles.govern":                     0.05,
+    "gov.roles.init_secs":                  0.5,
+    "gov.meter.temperature":                0.05,
+    "gov.meter.confidence_pull":            0.02,
+    "gov.prolongation.rules.erratic":       0.1,
+    "gov.patterns.density_cap":             1.0,
     "base_note": 1.0,        # semitones
     "bend":      1.0,        # cents
     "freq_hz":   5.0,        # absolute Hz (linear) — matches the +/-5 Hz
@@ -372,6 +438,12 @@ PARAM_DOCS = {
     "gov.harmony.step_rate_gain":      "how fast topological change licenses a Tonnetz step",
     "gov.harmony.rules.direction":     "weight: move away from / toward home with equilibrium",
     "gov.timespan.rules.surface":      "weight: on-beat and in-field tones gain prominence",
+    "gov.roles.govern":                "how much grouping/prolongation/harmony roles steer the score (0 = v4.15)",
+    "gov.roles.init_secs":             "newcomer role ramp, s (only when a roles.init value is below 1)",
+    "gov.meter.temperature":           "meter posterior sharpness; an unsure meter pulls to the grid less",
+    "gov.meter.confidence_pull":       "how much an unsure meter loosens the elastic pull (0 = off)",
+    "gov.prolongation.rules.erratic":  "weight: erraticness of the prolongation role nudges tension",
+    "gov.patterns.density_cap":        "1 = density ceiling limits ornamental hits per bar, 0 = off",
 }
 
 
@@ -523,6 +595,18 @@ class KeyboardController:
             # --- RAVE-tab keys (v4.11) -----------------------------------
             if self.mode == RAVE_MODE:
                 if ev.type == pg.KEYDOWN:
+                    # v4.15: lead-lane keys first (SHIFT + model key, v [ ] , .)
+                    shift = bool(getattr(ev, "mod", 0) & getattr(pg, "KMOD_SHIFT", 0x0003))
+                    lev = rave_lead_event_for(ch, shift, self.rave_model_keys)
+                    if lev is not None:
+                        if lev.type == RAVE_LEAD_MODEL:
+                            msg = f"RAVE lead model {lev.extras['index']}"
+                        elif lev.type == RAVE_LEAD_TOGGLE:
+                            msg = "RAVE lead lanes toggle"
+                        else:
+                            msg = f"RAVE lead {lev.param} {lev.value:+g}"
+                        self._emit(events, lev, msg)
+                        continue
                     if ch and ch in self.rave_model_keys:
                         idx = self.rave_model_keys.index(ch)
                         self._emit(events,

@@ -1,4 +1,4 @@
-# hazard_grouping.py -- Audible Lava / DSO v4.9.3
+# hazard_grouping.py -- Audible Lava / DSO v4.16 (v4.9.3 guards; v4.16 age-banded beam)
 # Grouping as an EVENT model, not a state-selection problem.
 #
 # Why this replaces the Viterbi beam
@@ -82,6 +82,33 @@
 #
 # The evidence half is gated in score_governor.py (young-blob lifecycle
 # events ignored, count changes smoothed and gated on persistence).
+#
+# v4.16 -- the beam could freeze for good
+# ---------------------------------------
+# Each frame the best hypothesis spawns a "boundary now" child that enters
+# the beam at parent + ln p. At neutral evidence p is about 0.02 per frame
+# even at the hazard cap, so the child starts about 4 nats behind. Once all
+# beam_size slots hold OLD hypotheses that sit within that margin of each
+# other, the child is pruned on every frame. Old hypotheses are all at the
+# hazard cap, so they pay the same continue cost per frame and their gaps
+# never change: the beam is frozen, no new boundary can ever be decoded,
+# and phrase boundaries stop for the rest of the run. A burst of strong
+# evidence is the usual cause: it plants several sibling hypotheses a
+# quarter-second apart, they age together, and they pack the beam.
+#
+# Exact semi-Markov Viterbi keeps the best path for EVERY possible boundary
+# time, so a young hypothesis always survives long enough to overtake an
+# old one (a young segment pays almost no continue cost; an overdue one
+# pays the capped hazard on every frame). Age-banded pruning approximates
+# that: besides the beam_size best paths, the best hypothesis in each age
+# band (0-0.5 s, 0.5-1, 1-2, 2-4 ... 32-64 s, 64 s and older) is kept.
+# The beam holds at most beam_size + 9 hypotheses, sorted by score as before.
+# Switch it off with "age_bands": 0 under "grouping" in governor_weights.json
+# (not a default key, so existing weight files are untouched).
+#
+# The per-frame hazard is now computed for every hypothesis in one
+# vectorised call (scipy.special) instead of two scipy.stats calls per
+# hypothesis, which is what made a wider beam expensive.
 
 from __future__ import annotations
 
@@ -219,26 +246,44 @@ class GammaIntervalModel:
         self.intervals.append(iv)
 
     # -- hazard ------------------------------------------------------------
-    def hazard_rate(self, tau: float) -> float:
-        """Instantaneous hazard f(tau)/S(tau) of the fitted Gamma, per second,
-        capped at hazard_rate_cap."""
-        tau = float(max(tau, 0.0))
+    def hazard_rates(self, taus) -> np.ndarray:
+        """Vectorised hazard f(tau)/S(tau) per second, capped at
+        hazard_rate_cap, for an array of elapsed times (v4.16).
+
+        One call per frame for the whole beam. scipy.special is used
+        directly (the same functions scipy.stats.gamma calls internally) to
+        avoid its per-call overhead, which dominated the old per-hypothesis
+        loop and made a wide beam cost ~4x the CPU.
+        """
+        taus = np.maximum(np.asarray(taus, dtype=np.float64), 0.0)
         k, th = self.shape, self.scale
         cap = self.hazard_rate_cap
         if th <= 0.0:
-            return 0.0
+            return np.zeros_like(taus)
+        x = taus / th
         try:
-            from scipy.stats import gamma as _g
-            sf = float(_g.sf(tau, a=k, scale=th))
-            pdf = float(_g.pdf(tau, a=k, scale=th))
+            from scipy.special import gammaincc, gammaln, xlogy
+            sf = gammaincc(k, x)
+            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                pdf = np.exp(xlogy(k - 1.0, x) - x - gammaln(k)) / th
         except Exception:                      # pragma: no cover - scipy present
-            x = tau / th
-            pdf = (x ** (k - 1) * math.exp(-x)) / (th * math.gamma(k))
-            sf = max(1.0 - _lower_gamma_reg(k, x), 1e-9)
-        if sf <= 1e-9:
-            # Far into the tail: as due as the model is allowed to be.
-            return cap
-        return float(min(pdf / sf, cap))
+            pdf = np.array([(xi ** (k - 1) * math.exp(-xi)) / (th * math.gamma(k)) if xi > 0 or k >= 1
+                            else float("inf") for xi in x])
+            sf = np.array([max(1.0 - _lower_gamma_reg(k, xi), 0.0) for xi in x])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            h = np.where(sf <= 1e-9, cap, np.minimum(pdf / np.maximum(sf, 1e-300), cap))
+        # Far into the tail (sf ~ 0) the model is as due as it is allowed to be.
+        return np.nan_to_num(h, nan=cap, posinf=cap)
+
+    def hazard_rate(self, tau: float) -> float:
+        """Instantaneous hazard f(tau)/S(tau) of the fitted Gamma, per second,
+        capped at hazard_rate_cap."""
+        return float(self.hazard_rates([tau])[0])
+
+    def hazards(self, taus, dt: float) -> np.ndarray:
+        """Vectorised hazard(): P(boundary within dt | none for tau), per tau."""
+        h = self.hazard_rates(taus)
+        return np.clip(-np.expm1(-h * max(float(dt), 0.0)), 0.0, 1.0)
 
     def hazard(self, tau: float, dt: float) -> float:
         """Probability that a boundary is due in the next dt seconds, given
@@ -404,7 +449,8 @@ class HazardGroupingModule:
 
     Weight keys (all under "grouping."): rules.<name>, prior_phrase_secs,
     prior_strength, phrase_floor_secs, hazard_cap_per_sec, evidence_rate,
-    beam_size, commit_lag_secs. reset_learning() is the live restore.
+    beam_size, commit_lag_secs, and (v4.16, not a default key) age_bands,
+    0 = off. reset_learning() is the live restore.
     """
 
     name = "grouping"
@@ -421,10 +467,16 @@ class HazardGroupingModule:
     # moves, nothing fires. Structural (the duration model makes a genuine
     # second phrase inside one second all but impossible anyway).
     REVISION_WINDOW_S = 1.0
+    # v4.16 age bands (upper edges, seconds since the hypothesised boundary).
+    # Log-spaced: recent placements are told apart finely, old ones coarsely.
+    # The last band is everything from 64 s up. See the module header.
+    AGE_BAND_EDGES_S = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
+    DEDUPE_S = 0.25            # one hypothesis per 250 ms of boundary time
 
     def __init__(self, weights: Optional[WeightStore] = None,
                  beam_size: int = 6, commit_lag_secs: float = 1.5,
-                 seed: int = 17, stochastic: bool = False):
+                 seed: int = 17, stochastic: bool = False,
+                 age_bands: bool = True):
         self.weights = weights
         self.rules: List[Rule] = [r for r in RuleRegistry.rules(self.name)
                                   if r.name not in self.IGNORED_RULES]
@@ -437,12 +489,16 @@ class HazardGroupingModule:
         self.commit_lag = float(self._w("commit_lag_secs", commit_lag_secs))
         self.rng = np.random.default_rng(seed)
         self.stochastic = bool(stochastic)      # legacy path, off by default
+        # v4.16: "grouping.age_bands" in the weights file overrides (0 = off)
+        self.age_bands = bool(self._w("age_bands", 1.0 if age_bands else 0.0))
 
         self.t = 0.0
         self.beam: List[Hypothesis] = [Hypothesis(t0=0.0, logp=0.0)]
         self.last_boundary_t = 0.0              # last COMMITTED boundary
+        self.last_fired_t = 0.0                 # where the last boundary FIRED (v4.16)
         self.n_boundaries = 0
         self.n_revisions = 0                    # re-placements absorbed (v4.9.3)
+        self.n_replacements = 0                 # ... of which the path dropped the old boundary (v4.16)
         self.n_resets = 0
         self.last: BoundaryDecision = BoundaryDecision()
 
@@ -475,6 +531,8 @@ class HazardGroupingModule:
             self.evidence.rate = float(value)
         elif key == "beam_size":
             self.beam_size = max(2, int(value))
+        elif key == "age_bands":
+            self.age_bands = bool(value)
         elif key == "commit_lag_secs":
             self.commit_lag = float(value)
         if self.weights:
@@ -505,6 +563,54 @@ class HazardGroupingModule:
 
     def _p_boundary(self, tau: float, ev_p: float, dt: float) -> float:
         return float(np.clip(self.intervals.hazard(tau, dt) * ev_p, 1e-9, 1.0 - 1e-9))
+
+    @staticmethod
+    def _path_contains(node: Optional[Hypothesis], t0: float) -> bool:
+        """Whether the parent chain from `node` contains a boundary at t0
+        (v4.16). Boundary times strictly decrease along the chain."""
+        while node is not None:
+            if abs(node.t0 - t0) < 1e-6:
+                return True
+            if node.t0 < t0 - 1e-6:
+                return False
+            node = node.parent
+        return False
+
+    def age_band(self, age_s: float) -> int:
+        """Index of the age band holding a hypothesis this old (v4.16)."""
+        for i, edge in enumerate(self.AGE_BAND_EDGES_S):
+            if age_s < edge:
+                return i
+        return len(self.AGE_BAND_EDGES_S)
+
+    def _prune(self, nxt: List[Hypothesis]) -> List[Hypothesis]:
+        """Keep the beam_size best paths, one hypothesis per DEDUPE_S of
+        boundary time (an identical t0 with a worse score can never win
+        later) -- and, v4.16, the best hypothesis in every age band, so a
+        young boundary hypothesis always survives long enough to overtake
+        an overdue one. Returned sorted by score, best first."""
+        nxt.sort(key=lambda h: -h.logp)
+        seen, uniq = set(), []
+        for h in nxt:
+            key = round(h.t0 / self.DEDUPE_S)
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append(h)
+        beam = uniq[: self.beam_size]
+        if self.age_bands and len(uniq) > len(beam):
+            have = {id(h) for h in beam}
+            bands = set()
+            for h in uniq:                       # best first, so first per band is its best
+                b = self.age_band(self.t - h.t0)
+                if b in bands:
+                    continue
+                bands.add(b)
+                if id(h) not in have:
+                    beam.append(h)
+                    have.add(id(h))
+            beam.sort(key=lambda h: -h.logp)
+        return beam
 
     # -- decode ------------------------------------------------------------
     def update(self, evidence: Dict[str, Any], dt: float) -> BoundaryDecision:
@@ -539,34 +645,23 @@ class HazardGroupingModule:
         ev_c = float(np.clip(ev_p, 0.02, 0.98))
         lr = float(np.clip(ev_c / (1.0 - ev_c), self.LR_MIN, self.LR_MAX))
         nxt: List[Hypothesis] = []
-        best_p = 0.0
-        for h in self.beam:
-            tau = self.t - h.t0
-            hz = float(np.clip(self.intervals.hazard(tau, dt), eps, 1.0 - 1e-6))
-            odds = (hz / (1.0 - hz)) * lr
-            p = float(np.clip(odds / (1.0 + odds), eps, 1.0 - eps))
-            best_p = max(best_p, p)
+        # v4.16: one vectorised hazard call for the whole beam
+        taus = self.t - np.fromiter((h.t0 for h in self.beam), dtype=np.float64, count=len(self.beam))
+        hz = np.clip(self.intervals.hazards(taus, dt), eps, 1.0 - 1e-6)
+        odds = (hz / (1.0 - hz)) * lr
+        ps = np.clip(odds / (1.0 + odds), eps, 1.0 - eps)
+        best_p = float(ps.max()) if len(ps) else 0.0
+        strength = float(np.clip(0.5 * ev_p + 0.5 * min(1.0, max(z, 0.0) / 3.0), 0.0, 1.0))
+        depth = 2 if (z > 2.0 and ev_p > 0.95) else (1 if z > 1.0 else 0)
+        for h, p in zip(self.beam, ps.tolist()):
             nxt.append(Hypothesis(t0=h.t0, logp=h.logp + math.log1p(-p),
                                   parent=h.parent,
                                   depth_at_birth=h.depth_at_birth,
                                   strength_at_birth=h.strength_at_birth))
-            strength = float(np.clip(0.5 * ev_p + 0.5 * min(1.0, max(z, 0.0) / 3.0), 0.0, 1.0))
-            depth = 2 if (z > 2.0 and ev_p > 0.95) else (1 if z > 1.0 else 0)
             nxt.append(Hypothesis(t0=self.t, logp=h.logp + math.log(p), parent=h,
                                   depth_at_birth=depth, strength_at_birth=strength))
 
-        # Prune: keep the K best paths, and only one hypothesis per boundary
-        # time (identical t0 with a worse score can never win later).
-        nxt.sort(key=lambda h: -h.logp)
-        seen, beam = set(), []
-        for h in nxt:
-            key = round(h.t0 / 0.25)   # 250 ms resolution: near-identical t0 is the same hypothesis
-            if key in seen:
-                continue
-            seen.add(key)
-            beam.append(h)
-            if len(beam) >= self.beam_size:
-                break
+        beam = self._prune(nxt)
         # Renormalise so logp does not drift to -inf over a long installation.
         top = beam[0].logp
         for h in beam:
@@ -588,18 +683,43 @@ class HazardGroupingModule:
         d = BoundaryDecision(p=best_p, hazard=self.intervals.hazard(self.t - best.t0, dt),
                              evidence=ev_p, z=z, raw_score=s, n_hyp=len(beam))
         if committed is not None and committed.t0 > self.last_boundary_t + 1e-6:
-            if self.n_boundaries > 0 and (committed.t0 - self.last_boundary_t) < self.REVISION_WINDOW_S:
+            gap = committed.t0 - self.last_boundary_t
+            # v4.16: a committed boundary is a NEW one only if the best path
+            # still runs through the boundary committed before it. If the path
+            # no longer contains that boundary, the decoder has MOVED it (it
+            # now believes the same boundary fell later). A move that stays
+            # within the phrase floor of where the boundary was FIRED is a
+            # re-placement: the boundary time is updated, nothing fires.
+            # Measuring from the fired time (not from the last moved position)
+            # stops a boundary sliding along forever under steady churn: once
+            # it has moved a phrase floor away it counts as a new boundary.
+            # Without this an unfrozen beam fired the same boundary again and
+            # again as the evidence slid it along (most of the extra
+            # boundaries a wide beam produced were these).
+            on_path = self.n_boundaries == 0 or self._path_contains(committed.parent, self.last_boundary_t)
+            if on_path:
+                replaced = gap < self.REVISION_WINDOW_S
+            else:
+                replaced = (committed.t0 - self.last_fired_t) < max(self.REVISION_WINDOW_S,
+                                                                    self.intervals.mean_floor)
+            if self.n_boundaries > 0 and replaced:
                 # re-placement of the boundary already committed (see REVISION_WINDOW_S)
                 self.last_boundary_t = committed.t0
                 self.n_revisions += 1
+                if not on_path:
+                    self.n_replacements += 1
             else:
                 fired = True
                 d.fired = True
                 d.strength = committed.strength_at_birth
                 d.depth = committed.depth_at_birth
                 d.committed_lag = self.t - committed.t0
-                self.intervals.observe(committed.t0 - self.last_boundary_t)
+                # the phrase just ended began at the previous boundary on this
+                # path, or -- if the path dropped it -- where the last one fired
+                prev = self.last_boundary_t if on_path else self.last_fired_t
+                self.intervals.observe(committed.t0 - prev)
                 self.last_boundary_t = committed.t0
+                self.last_fired_t = committed.t0
                 self.n_boundaries += 1
 
         self.last = d
@@ -629,7 +749,10 @@ class HazardGroupingModule:
             "raw_score": round(d.raw_score, 3),
             "n_boundaries": self.n_boundaries,
             "n_revisions": self.n_revisions,
+            "n_replacements": self.n_replacements,
             "n_resets": self.n_resets,
+            "n_hyp": len(self.beam),
+            "age_bands": bool(self.age_bands),
             "beam": [{"t0": round(h.t0, 2), "logp": round(h.logp, 2)} for h in self.beam[:4]],
             "segmentation": self.segmentation(),
             "phrase_model": self.intervals.state(),
